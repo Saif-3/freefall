@@ -41,7 +41,7 @@ cleanup() {
 trap cleanup EXIT
 
 # Xvfb selects an unused display and writes the number once it is ready.
-Xvfb -displayfd 3 -screen 0 1280x800x24 -nolisten tcp +extension COMPOSITE +extension RANDR \
+Xvfb -displayfd 3 -screen 0 1280x800x24 -nolisten tcp +extension COMPOSITE -extension RANDR \
   3>"$SCRATCH/display" >"$SCRATCH/xvfb.log" 2>&1 &
 PIDS+=($!)
 for _ in $(seq 100); do
