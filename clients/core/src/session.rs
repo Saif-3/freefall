@@ -11,6 +11,45 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+/// Ask the local user before allowing a confirmation-required action.
+/// Headless launches and non-terminal sessions always deny.
+fn terminal_confirmation(summary: &str) -> bool {
+    use std::io::{self, IsTerminal, Write};
+
+    let stdin = io::stdin();
+    let mut stderr = io::stderr();
+
+    if !stdin.is_terminal() || !stderr.is_terminal() {
+        return false;
+    }
+
+    // Treat model- or app-provided text as untrusted terminal content.
+    let safe_summary: String = summary
+        .chars()
+        .take(320)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+
+    if writeln!(
+        stderr,
+        "\nFREEFALL APPROVAL REQUIRED\n{}\nApprove this exact action? Type y + Enter. Anything else denies:",
+        safe_summary
+    )
+    .and_then(|_| stderr.flush())
+    .is_err()
+    {
+        return false;
+    }
+
+    let mut answer = String::new();
+    if stdin.read_line(&mut answer).is_err() {
+        return false;
+    }
+
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+
 use crate::backend::{AxAction, Backends};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
@@ -85,7 +124,9 @@ fn another_freefall(error: String) -> String {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
-const KEEP_FRAMES: usize = 16;
+// Screens are refreshed every second while local models plan.
+// Keep lightweight mappings long enough for slower local inference.
+const KEEP_FRAMES: usize = 512;
 const KEEP_TABLES: usize = 8;
 
 const POINTER_REFUSAL_HINT: &str =
@@ -427,7 +468,12 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let prompt_enabled =
+                    std::env::var("FREEFALL_CONFIRM_PROMPT").as_deref() == Ok("1");
+
+                let approved = !self.stopped
+                    && (self.cfg.confirm == ConfirmPolicy::Approve
+                        || (prompt_enabled && terminal_confirmation(&r.summary)));
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,

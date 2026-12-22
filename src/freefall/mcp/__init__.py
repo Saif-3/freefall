@@ -41,8 +41,7 @@ class LocalHTTP(FastMCP):
 
             return handle
 
-        app.add_middleware(authenticate)
-        return app
+        return authenticate(app)
 
 
 class Decision(BaseModel):

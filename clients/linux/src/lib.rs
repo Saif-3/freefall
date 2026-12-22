@@ -146,8 +146,47 @@ pub fn take_max_width(args: Vec<String>) -> Result<(Vec<String>, Option<u32>), S
     Ok((rest, width))
 }
 
+/// Ask separately for permission to control the real keyboard and pointer.
+fn request_drive_control_consent() -> Result<(), String> {
+    let status = std::process::Command::new("zenity")
+        .args([
+            "--question",
+            "--no-markup",
+            "--width=560",
+            "--title=Freefall - Computer Control Permission",
+            "--ok-label=Allow for this session",
+            "--cancel-label=Cancel",
+            "--text=Freefall may move your pointer, click, scroll and type on your computer. This permission applies only to this session.\n\nOn X11, press Escape twice to stop Freefall. On Wayland, Freefall requires the desktop to bind a working Stop shortcut before it can control input.\\n\\nAllow computer control?",
+        ])
+        .status()
+        .map_err(|err| {
+            format!("Cannot open the Drive permission dialog. Install zenity and check your graphical session: {err}")
+        })?;
+
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Drive permission was not granted. No screen or input session was started.".into())
+    }
+}
+
 /// Run against the brain with the real Linux backends.
 pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
+    if a.mode == Mode::Drive && a.private.is_some() {
+        return Err(
+            "Linux Drive mode currently requires full-screen scope; --private is disabled until input can be restricted to the target window."
+                .into(),
+        );
+    }
+
+    // This prompt must happen before creating any OS capture/control backend.
+    let drive_consent = if a.mode == Mode::Drive {
+        request_drive_control_consent()?;
+        true
+    } else {
+        false
+    };
+
     let real = real_backends(a.mode, a.private.as_deref())?;
     let monitor = require_monitor(a.mode, real.monitor).map_err(|why| with_cause(why, real.monitor_error))?;
     let hooks = RunHooks {
@@ -156,6 +195,7 @@ pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
         user_events: user_monitor(monitor),
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
+        drive_consent,
         owner_token: None,
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
@@ -206,6 +246,13 @@ pub fn main() -> i32 {
 
 /// The Linux backends for this session.
 pub fn real_backends(mode: Mode, private: Option<&str>) -> Result<Real, String> {
+    if mode == Mode::Drive && private.is_some() {
+        return Err(
+            "Linux Drive mode currently requires full-screen scope; --private is disabled until input can be restricted to the target window."
+                .into(),
+        );
+    }
+
     #[cfg(target_os = "linux")]
     {
         linux::build(mode, private)
@@ -303,6 +350,17 @@ mod linux {
                     })?),
                     _ => None,
                 };
+                // Bind the global stop shortcut before opening RemoteDesktop.
+                let (stop_monitor, monitor_error) = match portal_dbus::start_shortcut_monitor(tx) {
+                    Ok(()) => (Some(monitor), None),
+                    Err(err) => (None, Some(err)),
+                };
+
+                // Refuse acting modes if the compositor cannot stop the agent.
+                if stop_monitor.is_none() {
+                    require_monitor(mode, None).map_err(|why| with_cause(why, monitor_error.clone()))?;
+                }
+
                 let mut session = portal_dbus::Portal::connect()?.start(target.is_some(), mode == Mode::Drive)?;
                 let frames = frame_source(session.fd.take().ok_or("no PipeWire remote")?, &session.stream)?;
                 let session = std::rc::Rc::new(session);
@@ -312,11 +370,6 @@ mod linux {
                 } else {
                     Box::new(input::ElementsOnly)
                 };
-                // No bound stop shortcut means no monitor: acting modes are refused.
-                let (monitor, monitor_error) = match portal_dbus::start_shortcut_monitor(tx) {
-                    Ok(()) => (Some(monitor), None),
-                    Err(err) => (None, Some(err)),
-                };
                 Ok(Real {
                     backends: Backends {
                         capture: Box::new(capture),
@@ -325,7 +378,7 @@ mod linux {
                         probe: Box::new(ProcProbe),
                     },
                     target,
-                    monitor,
+                    monitor: stop_monitor,
                     monitor_error,
                 })
             }

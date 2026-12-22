@@ -67,16 +67,17 @@ pub fn char_keysym(c: char) -> Option<u32> {
 }
 
 pub fn keysym(key: &str) -> Result<u32, String> {
-    let k = key.to_ascii_lowercase();
-    if let Some((_, sym)) = NAMED.iter().find(|(n, _)| *n == k) {
+    let lower = key.to_ascii_lowercase();
+    if let Some((_, sym)) = NAMED.iter().find(|(n, _)| *n == lower) {
         return Ok(*sym);
     }
-    if let Some(n) = k.strip_prefix('f').and_then(|n| n.parse::<u32>().ok())
+    if let Some(n) = lower.strip_prefix('f').and_then(|n| n.parse::<u32>().ok())
         && (1..=12).contains(&n)
     {
         return Ok(0xffbe + n - 1);
     }
-    let mut chars = k.chars();
+    // Preserve character case: uppercase characters may require Shift.
+    let mut chars = key.chars();
     match (chars.next(), chars.next()) {
         (Some(c), None) => char_keysym(c).ok_or(format!("unsupported Linux key: {key}")),
         _ => Err(format!("unsupported Linux key: {key}")),
@@ -133,6 +134,7 @@ mod tests {
         assert_eq!(keysym("cmd"), Ok(0xffeb));
         assert_eq!(keysym("f12"), Ok(0xffc9));
         assert_eq!(keysym("a"), Ok(0x61));
+        assert_eq!(keysym("A"), Ok(0x41));
         assert_eq!(keysym("/"), Ok(0x2f));
         assert!(keysym("f13").is_err());
         assert!(keysym("hyper").is_err());

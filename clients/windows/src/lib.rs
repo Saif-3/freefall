@@ -68,6 +68,10 @@ pub fn main() -> i32 {
             return 2;
         }
     };
+    if !a.fake && a.mode == freefall_client_core::protocol::Mode::Drive {
+        eprintln!("Drive mode is not available in the Windows client yet.");
+        return 2;
+    }
     let print = |line: String| println!("{line}");
     let result = if a.fake {
         // --fake never starts a brain: it is the Start menu entry's check
@@ -143,6 +147,7 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         user_events: Box::new(move || monitor.drain()),
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
+        drive_consent: false,
         owner_token,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
@@ -154,6 +159,7 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         target: FAKE_TARGET,
         user_events: Box::new(Vec::new),
         consent: Some(Gate::terminal(a.yes)),
+        drive_consent: false,
         owner_token,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())

@@ -166,6 +166,43 @@ impl Portal {
         let mut o = Options::new();
         o.insert("handle_token", Value::from(token.as_str()));
         let results = self.request(if remote { RD } else { SC }, "Start", &token, &(&handle, "", o))?;
+        // RemoteDesktop.Start returns the device types actually granted
+        // by the user. Never claim Drive is ready without both devices.
+        if remote {
+            let value = results
+                .get("devices")
+                .ok_or("KDE RemoteDesktop did not report granted devices; refusing Drive mode")?;
+
+            let granted = match &**value {
+                Value::U32(mask) => *mask,
+                other => {
+                    return Err(format!(
+                        "KDE RemoteDesktop returned an invalid devices value: {other:?}"
+                    ));
+                }
+            };
+
+            let required = portal::DEVICE_KEYBOARD | portal::DEVICE_POINTER;
+            let missing_mask = required & !granted;
+            let mut missing = Vec::new();
+
+            if missing_mask & portal::DEVICE_KEYBOARD != 0 {
+                missing.push("keyboard");
+            }
+            if missing_mask & portal::DEVICE_POINTER != 0 {
+                missing.push("pointer");
+            }
+
+            if !missing.is_empty() {
+                return Err(format!(
+                    "KDE RemoteDesktop did not grant {} access (granted device mask: 0x{granted:x}).                      Re-open the portal permission dialog and enable both keyboard and pointer.",
+                    missing.join(" and ")
+                ));
+            }
+
+            eprintln!("[freefall] RemoteDesktop granted keyboard and pointer (mask: 0x{granted:x}).");
+        }
+
         let streams = results.get("streams").map(|v| parse_streams(v)).unwrap_or_default();
         let stream = streams.into_iter().next().ok_or("the portal started no stream")?;
         if private && stream.source_type.is_some_and(|t| t != portal::SOURCE_WINDOW) {
@@ -403,15 +440,139 @@ impl Capture for PortalCapture {
 
 // ------------------------------------------------------------------ drive-mode input
 
-/// RemoteDesktop portal input for drive mode (the user allowed it in the
-/// compositor's dialog).
+/// RemoteDesktop portal input for Drive mode.
+///
+/// Tracks held keys and buttons so stop, takeover, errors and Drop
+/// explicitly send release notifications through the portal.
 pub struct RemoteInput {
     session: Rc<PortalSession>,
+    held: freefall_client_core::plan::Held,
 }
 
 impl RemoteInput {
     pub fn new(session: Rc<PortalSession>) -> Self {
-        RemoteInput { session }
+        RemoteInput {
+            session,
+            held: freefall_client_core::plan::Held::default(),
+        }
+    }
+
+    fn post_op(&self, op: Op) -> Result<(), String> {
+        let s = &self.session;
+        let handle = ObjectPath::from(&s.handle);
+        let origin = s.stream.position.unwrap_or([0, 0]);
+
+        match op {
+            Op::Motion { x, y } => {
+                s.notify(
+                    "NotifyPointerMotionAbsolute",
+                    &(
+                        &handle,
+                        Options::new(),
+                        s.stream.node,
+                        x - origin[0] as f64,
+                        y - origin[1] as f64,
+                    ),
+                )?;
+            }
+            Op::Button { button, press } => {
+                s.notify(
+                    "NotifyPointerButton",
+                    &(&handle, Options::new(), keysyms::evdev_button(button), press as u32),
+                )?;
+            }
+            Op::Scroll { x_button, count } => {
+                let axis: u32 = if x_button >= 6 { 1 } else { 0 };
+                let steps = if x_button == 4 || x_button == 6 {
+                    -(count as i32)
+                } else {
+                    count as i32
+                };
+
+                s.notify("NotifyPointerAxisDiscrete", &(&handle, Options::new(), axis, steps))?;
+            }
+            Op::Key { keysym, press } => {
+                s.notify(
+                    "NotifyKeyboardKeysym",
+                    &(&handle, Options::new(), keysym as i32, press as u32),
+                )?;
+            }
+            Op::Sleep { ms } => {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn send_events(&mut self, events: &[PlannedEvent], track: bool) -> Result<(), String> {
+        for event in events {
+            if let PlannedEvent::Unicode { text } = event {
+                for ch in text.chars() {
+                    let sym = keysyms::char_keysym(ch).ok_or("bad_command: control character in text")?;
+                    let key = ch.to_string();
+
+                    self.post_op(Op::Key {
+                        keysym: sym,
+                        press: true,
+                    })?;
+
+                    if track {
+                        self.held.apply(&PlannedEvent::KeyDown { key: key.clone() });
+                    }
+
+                    self.post_op(Op::Key {
+                        keysym: sym,
+                        press: false,
+                    })?;
+
+                    if track {
+                        self.held.apply(&PlannedEvent::KeyUp { key });
+                    }
+                }
+            } else {
+                for op in input::ops(std::slice::from_ref(event))? {
+                    self.post_op(op)?;
+                }
+
+                if track {
+                    self.held.apply(event);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn release_with(&mut self, back: bool) -> Result<Vec<String>, String> {
+        let names = self.held.names();
+
+        let events = if back {
+            self.held.let_go_events()
+        } else {
+            self.held.release_events()
+        };
+
+        let mut errors = Vec::new();
+
+        // Best-effort release: do not stop after the first failed notification.
+        for event in &events {
+            if let Err(err) = self.send_events(std::slice::from_ref(event), false) {
+                errors.push(err);
+            }
+        }
+
+        self.held.clear();
+
+        if errors.is_empty() {
+            Ok(names)
+        } else {
+            Err(format!(
+                "input: RemoteDesktop could not fully release [{}]: {}",
+                names.join(", "),
+                errors.join("; ")
+            ))
+        }
     }
 }
 
@@ -424,47 +585,37 @@ impl Input for RemoteInput {
         &mut self,
         events: &[PlannedEvent],
         mode: Mode,
-        target: Option<TargetBinding>,
+        _target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
         if mode != Mode::Drive {
-            return input::ElementsOnly.post(events, mode, target);
+            return input::ElementsOnly.post(events, mode, None);
         }
-        let s = &self.session;
-        let handle = ObjectPath::from(&s.handle);
-        let origin = s.stream.position.unwrap_or([0, 0]);
-        for op in input::ops(events)? {
-            match op {
-                Op::Motion { x, y } => s.notify(
-                    "NotifyPointerMotionAbsolute",
-                    &(
-                        &handle,
-                        Options::new(),
-                        s.stream.node,
-                        x - origin[0] as f64,
-                        y - origin[1] as f64,
-                    ),
-                )?,
-                Op::Button { button, press } => s.notify(
-                    "NotifyPointerButton",
-                    &(&handle, Options::new(), keysyms::evdev_button(button), press as u32),
-                )?,
-                Op::Scroll { x_button, count } => {
-                    let axis: u32 = if x_button >= 6 { 1 } else { 0 };
-                    let steps = if x_button == 4 || x_button == 6 {
-                        -(count as i32)
-                    } else {
-                        count as i32
-                    };
-                    s.notify("NotifyPointerAxisDiscrete", &(&handle, Options::new(), axis, steps))?
-                }
-                Op::Key { keysym, press } => s.notify(
-                    "NotifyKeyboardKeysym",
-                    &(&handle, Options::new(), keysym as i32, press as u32),
-                )?,
-                Op::Sleep { ms } => std::thread::sleep(std::time::Duration::from_millis(ms)),
-            }
+
+        match self.send_events(events, true) {
+            Ok(()) => Ok("hid-events"),
+            Err(err) => match self.release_with(true) {
+                Ok(_) => Err(err),
+                Err(cleanup) => Err(format!("{err}; {cleanup}")),
+            },
         }
-        Ok("hid-events")
+    }
+
+    fn held(&self) -> Vec<String> {
+        self.held.names()
+    }
+
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        self.release_with(false)
+    }
+
+    fn let_go(&mut self) -> Result<Vec<String>, String> {
+        self.release_with(true)
+    }
+}
+
+impl Drop for RemoteInput {
+    fn drop(&mut self) {
+        let _ = self.release_with(true);
     }
 }
 
