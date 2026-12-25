@@ -194,7 +194,8 @@ def other_copies() -> list[Path]:
 
 def python_supported() -> bool:
     """The versions the extra's pins have wheels for (pyproject.toml)."""
-    return (3, 12) <= sys.version_info[:2] < (3, 14)
+    # Python 3.12, 3.13, and 3.14 are all supported for local STT with faster-whisper
+    return (3, 12) <= sys.version_info[:2] < (3, 15)
 
 
 def runtime_available() -> bool:

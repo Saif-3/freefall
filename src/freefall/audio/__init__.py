@@ -1,5 +1,6 @@
-"""Audio: sources (WAV, mic), energy VAD, pluggable STT, voice pipeline."""
+"""Audio: sources (WAV, mic), energy VAD, pluggable STT, voice pipeline, and TTS."""
 
+from . import tts
 from .sources import mic_chunks, read_wav, wav_chunks, write_wav
 from .stt import FakeSTT, make_stt
 from .vad import EnergyVAD, rms_dbfs
@@ -16,4 +17,5 @@ __all__ = [
     "rms_dbfs",
     "wav_chunks",
     "write_wav",
+    "tts",
 ]

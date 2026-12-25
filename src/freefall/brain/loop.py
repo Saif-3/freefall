@@ -2391,6 +2391,15 @@ class Brain:
                 self.print(f"stopped: {result.error}")
                 break
             turn += 1
+            # Emit canonical task event for learning integration
+            if self.tasks is not None and self.task is not None:
+                self._log(
+                    "task_event",
+                    task_id=self.note_task_id or (self.tasks.active().id if self.tasks.active() else 0),
+                    event_type="turn_start",
+                    task_title=self.task,
+                    timestamp=self.clock.now(),
+                )
             early = None
             if (
                 self._turn_mutated
